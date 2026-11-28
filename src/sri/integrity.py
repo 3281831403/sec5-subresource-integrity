@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 STRENGTH = {"md5": 0, "sha1": 1, "sha256": 2, "sha384": 3, "sha512": 4}
@@ -20,25 +21,48 @@ _HASHERS = {
     "sha512": hashlib.sha512,
 }
 
+# A digest is a non-empty run of base64 characters followed by at most two
+# padding equals signs.  Anything else (interior padding, other characters,
+# more than two trailing '=') is malformed.
+_DIGEST_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}\Z")
+
+
+def _normalise_digest(digest: str) -> str:
+    """Validate a base64 digest and strip all trailing padding."""
+    if not _DIGEST_RE.match(digest):
+        raise ValueError(ERR_MALFORMED)
+    return digest.rstrip("=")
+
 
 def parse_integrity(value: str) -> List[Tuple[str, str]]:
-    """Parse an integrity attribute into ``(algorithm, digest)`` pairs."""
-    tokens = [part.strip() for part in str(value or "").split(",") if part.strip()]
+    """Parse an integrity attribute into ``(algorithm, digest)`` pairs.
+
+    Tokens are separated by whitespace.  The algorithm name is lower-cased and
+    the digest is returned with all trailing base64 padding removed.
+    """
+    text = str(value) if value is not None else ""
     parsed: List[Tuple[str, str]] = []
-    for token in tokens:
+    for token in text.split():
         if "-" not in token:
-            raise ValueError("%s: %s" % (ERR_MALFORMED, value))
+            raise ValueError(ERR_MALFORMED)
         algorithm, _separator, digest = token.partition("-")
-        parsed.append((algorithm, digest))
+        algorithm = algorithm.lower()
+        if not algorithm or not digest:
+            raise ValueError(ERR_MALFORMED)
+        parsed.append((algorithm, _normalise_digest(digest)))
     return parsed
 
 
 def choose_strongest(algorithms: Sequence[str]) -> Optional[str]:
     """Return the strongest known algorithm name, or ``None``."""
+    strongest: Optional[str] = None
     for algorithm in algorithms:
-        if algorithm in STRENGTH:
-            return algorithm
-    return None
+        name = str(algorithm).strip().lower()
+        if name not in STRENGTH:
+            continue
+        if strongest is None or STRENGTH[name] > STRENGTH[strongest]:
+            strongest = name
+    return strongest
 
 
 def _payload(body) -> bytes:
@@ -52,15 +76,21 @@ def _payload(body) -> bytes:
 def _b64(data: bytes, algorithm: str) -> str:
     hasher = _HASHERS[algorithm]()
     hasher.update(data)
-    return base64.b64encode(hasher.digest()).decode("ascii")
+    return base64.b64encode(hasher.digest()).decode("ascii").rstrip("=")
 
 
 def _allowed(policy) -> set:
-    settings = policy or {}
-    allowed = settings.get("algorithms", DEFAULT_ALGORITHMS)
+    if policy is None:
+        allowed = DEFAULT_ALGORITHMS
+    elif isinstance(policy, Mapping):
+        allowed = policy.get("algorithms", DEFAULT_ALGORITHMS)
+    else:
+        allowed = policy
+    if allowed is None:
+        allowed = DEFAULT_ALGORITHMS
     if isinstance(allowed, str):
         allowed = [allowed]
-    return set(allowed)
+    return {str(entry).strip().lower() for entry in allowed}
 
 
 def verify(body, integrity: str, policy=None) -> bool:
@@ -69,27 +99,33 @@ def verify(body, integrity: str, policy=None) -> bool:
     tokens = parse_integrity(integrity)
     if not tokens:
         return False
-    if any(algorithm not in _HASHERS for algorithm, _digest in tokens):
+    if not data:
         return False
     allowed = _allowed(policy)
-    candidates = [(a, d) for a, d in tokens if a in allowed]
-    if not candidates:
+    eligible = [
+        (algorithm, digest)
+        for algorithm, digest in tokens
+        if algorithm in _HASHERS and algorithm in allowed
+    ]
+    if not eligible:
         return False
-    matched: List[bool] = []
-    for algorithm, digest in candidates:
-        matched.append(digest == _b64(data, algorithm))
-    return all(matched)
+    strongest = choose_strongest([algorithm for algorithm, _digest in eligible])
+    if strongest is None or strongest in WEAK_ALGORITHMS:
+        return False
+    expected = _b64(data, strongest)
+    return any(
+        digest == expected
+        for algorithm, digest in eligible
+        if algorithm == strongest
+    )
 
 
 def batch_verify(items: Sequence[Tuple]) -> Dict[int, bool]:
     """Verify several resources, each one independently of the others."""
     results: Dict[int, bool] = {}
-    cache: Dict[str, bool] = {}
     for index, item in enumerate(items):
         body = item[0]
         integrity = item[1]
         policy = item[2] if len(item) > 2 else None
-        if integrity not in cache:
-            cache[integrity] = verify(body, integrity, policy)
-        results[index] = cache[integrity]
+        results[index] = verify(body, integrity, policy)
     return results
